@@ -705,3 +705,28 @@ array crate to lean on either.
 > The "no Rust openEO engine" + "rustac is the standard" claims are to Jan-2026
 > knowledge; NOT web-verified (search hit a usage-credits error). Re-confirm current
 > rustac versions + scan crates.io for any new openEO Rust effort before acting.
+
+### 9.2 `reduce_dimension` reducer gaps (gap analysis — recorded, not shipped)
+
+**Verified 2026-06-24.** `eval_reduce.rs::Reducer` has 10 built-ins
+(mean/min/max/sum/median/count/first/last/sd/variance); `ReducerKind::SubGraph`
+(`eval_reduce_subgraph`) additionally composes those array-reducers with ~30
+registered scalar ops per-pixel (so `range = subtract(max,min)` already works).
+The genuine gaps vs openEO 1.3.0 / xarray (grep-confirmed absent in
+`geo_executor/`), **ranked by real-world bite**:
+
+| Missing | openEO process | Bite | Root cause |
+|---|---|---|---|
+| **Temporal binning** | `aggregate_temporal[_period]` | 🔴 high — no *monthly/seasonal* composite, only all-time | different process; `reduce_dimension` collapses the WHOLE axis to one value. Only `aggregate_spatial[_point]` exist in `eval_misc.rs` |
+| **Mode** | `mode` | 🔴 high — no SCL/categorical majority composite | reduce path is `RasterDataset<f32>` only; categorical wants int |
+| **Configurable nodata** | `ignore_nodata=false` | 🟡 med — orbit hardcodes NA-skip (`eval_reduce.rs:521`) | spec-conformance, not a process |
+| **Gap-fill** | `array_interpolate_linear` | 🟡 med (cloudy series) | needs cross-time interpolation |
+| **Product** | `product` | 🟢 low | trivial enum arm |
+| **Quantiles / extrema** | `quantiles`, `extrema` | 🟢 low | **return arrays** → don't fit the `(1,R,C)` per-pixel-scalar worker output |
+
+**Architectural root**: the reduce worker returns ONE f32 per pixel → output
+`(1,R,C)`, and the path is f32-only. Array-returning reducers (quantiles/
+extrema/sort/histogram) and categorical ones (mode) need an output-shape or
+dtype change, not just a new match arm. Only **temporal binning** and **mode**
+actually bite a real S2 user; the rest are nice-to-have. Build nothing without
+explicit scope approval.

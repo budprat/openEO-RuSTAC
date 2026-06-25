@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 - BUG-001..005 (diamond-DAG): `mask_scl_dilation` mixed-resolution, `reduce_dimension` index allow-list, `apply` post-`merge_cubes`, `reduce_dimension(bands)`, `apply` multi-band.
 - **`filter_temporal` / `filter_bbox` / `filter_spatial` were silent no-ops** that returned UNFILTERED data — now perform real filtering (scene-datetime pruning / per-band-scene re-crop), and reject inputs they can't filter instead of silently passing them through.
 - **`resample_spatial`** warped only the first band of the first scene (dropping the rest) — now reprojects every band × scene and preserves the band map; rejects an unsupported non-zero `resolution`.
+- **P2 async-tiff output dropped the source CRS** (`orbit-geo` `stitch_and_write`) — the SR re-open was a no-op stub, so cropped GeoTIFFs carried a geo-transform but no projection. On the default P2-full path this propagated `epsg=0` through `inspect_first_file` and **de-georeferenced the final `result.tif`**. Now tags output via the IFD GeoKeyDirectory EPSG (TraditionalGisOrder, matching the P1 path). PNG outputs were unaffected.
+- The P2→P1 fallbacks for **multi-band** and **non-tiled (strip)** sources now log at `info` (was `debug`) — they are correct but slower (no HTTP/2 multiplexing), and were previously invisible without `RUST_LOG=debug`.
 
 ### Removed
 - The `docs/` tree (plans, parity, perf, archive, README) removed from version control; build/run/perf guidance consolidated into `CLAUDE.md` (incl. §9 deferred work). `docs/` and `.claude/` are now git-ignored.
