@@ -697,7 +697,7 @@ pub async fn download_via_async_tiff_with_crs_and_meta(
     // Tiled-COG check: we only support tiled output today; strip-only TIFFs
     // get the libgdal fallback (which uses scanline IO transparently).
     if ifd.tile_width().is_none() || ifd.tile_height().is_none() {
-        tracing::debug!(src = %src, "async_tiff: source is not tiled -- falling back to in_process");
+        tracing::info!(src = %src, "async_tiff: source is not tiled -- P2->P1 libgdal fallback (correct but slower; no HTTP/2 multiplexing)");
         return crate::providers::download_in_process_with_crs(
             src,
             dst,
@@ -803,7 +803,7 @@ async fn fetch_and_stitch_then_write(
     if ifd.samples_per_pixel() != 1 {
         // Multi-band path not yet implemented for the async stitch; fall
         // back to libgdal which handles it transparently.
-        tracing::debug!(src = %src, "async_tiff: multi-band source -- falling back");
+        tracing::info!(src = %src, "async_tiff: multi-band source -- P2->P1 libgdal fallback (correct but slower; no HTTP/2 multiplexing)");
         return crate::providers::download_in_process_with_crs(
             src,
             dst,
@@ -848,6 +848,12 @@ async fn fetch_and_stitch_then_write(
             .map_err(|e| Error::Other(format!("async_tiff: fetch_tiles {src}: {e}")))?
     };
 
+    // Source CRS for output tagging — lifted from the IFD GeoKeyDirectory on
+    // the async side (the IFD is !Send, so we extract the plain EPSG before
+    // crossing into spawn_blocking). Without this the stitched GeoTIFF carries
+    // a geo_transform but no projection, which de-georeferences the deliverable.
+    let src_epsg: Option<u32> = ifd_epsg_from_gkd(ifd).map(u32::from);
+
     // Decode + stitch happens off the async runtime so we don't block tokio.
     // We pass owned data; decode operates synchronously on CPU.
     let registry = Arc::new(DecoderRegistry::default());
@@ -887,25 +893,25 @@ async fn fetch_and_stitch_then_write(
                 &dst_buf, registry.clone(), iter, (first_x, first_y, data0),
                 tile_w, tile_h, &window, origin_x, pix_w, origin_y, pix_h,
                 read_col_start, read_row_start, read_col_end, read_row_end,
-                gkd_epsg_from_ifd_via_dummy(),
+                src_epsg,
             ),
             TypedArray::Int16(data0) => stitch_and_write::<i16>(
                 &dst_buf, registry.clone(), iter, (first_x, first_y, data0),
                 tile_w, tile_h, &window, origin_x, pix_w, origin_y, pix_h,
                 read_col_start, read_row_start, read_col_end, read_row_end,
-                gkd_epsg_from_ifd_via_dummy(),
+                src_epsg,
             ),
             TypedArray::UInt8(data0) => stitch_and_write::<u8>(
                 &dst_buf, registry.clone(), iter, (first_x, first_y, data0),
                 tile_w, tile_h, &window, origin_x, pix_w, origin_y, pix_h,
                 read_col_start, read_row_start, read_col_end, read_row_end,
-                gkd_epsg_from_ifd_via_dummy(),
+                src_epsg,
             ),
             TypedArray::Float32(data0) => stitch_and_write::<f32>(
                 &dst_buf, registry.clone(), iter, (first_x, first_y, data0),
                 tile_w, tile_h, &window, origin_x, pix_w, origin_y, pix_h,
                 read_col_start, read_row_start, read_col_end, read_row_end,
-                gkd_epsg_from_ifd_via_dummy(),
+                src_epsg,
             ),
             other => Err(Error::Other(format!(
                 "async_tiff: unsupported dtype {other:?} (got {dtype:?})"
@@ -914,14 +920,6 @@ async fn fetch_and_stitch_then_write(
     })
     .await
     .map_err(|e| Error::Other(format!("async_tiff: join: {e}")))?
-}
-
-/// Placeholder while the GeoKeyDirectory snapshot is not passed across the
-/// `spawn_blocking` boundary. The write side reconstructs the EPSG from
-/// the source TIFF re-read inside libgdal -- a clean way to keep the
-/// blocking closure free of `!Send` types from the async-tiff IFD.
-fn gkd_epsg_from_ifd_via_dummy() -> Option<u32> {
-    None
 }
 
 /// Convenience that always returns 0 for the empty-window case.
@@ -949,7 +947,7 @@ fn stitch_and_write<T>(
     read_row_start: usize,
     read_col_end: usize,
     read_row_end: usize,
-    _src_epsg: Option<u32>,
+    src_epsg: Option<u32>,
 ) -> Result<PathBuf>
 where
     T: Copy + Default + gdal::raster::GdalType + num_traits::NumCast,
@@ -1041,13 +1039,20 @@ where
     ds.set_geo_transform(&out_gt).map_err(|e| {
         Error::Other(format!("async_tiff: set_geo_transform: {e}"))
     })?;
-    // Note: SR is not propagated from the async-tiff IFD path. To keep
-    // dst CRS-aware, we re-open the source via libgdal solely to extract
-    // the spatial_ref. This is a cheap header-only open; the heavy IO
-    // already happened over object_store.
-    if let Ok(orig) = gdal::Dataset::open(window_src_for_sr(dst)) {
-        // No-op branch -- only reached in error paths; see comment above.
-        let _ = orig;
+    // Tag the output with the source CRS (lifted from the IFD GeoKeyDirectory).
+    // Without this the stitched GeoTIFF carries a geo_transform but no
+    // projection, which propagates epsg=0 through `inspect_first_file` and
+    // de-georeferences the final result. TraditionalGisOrder matches the P1
+    // (`download_in_process_with_crs`) output's axis mapping.
+    if let Some(epsg) = src_epsg {
+        if epsg > 0 {
+            use gdal::spatial_ref::{AxisMappingStrategy, SpatialRef};
+            let mut sr = SpatialRef::from_epsg(epsg)
+                .map_err(|e| Error::Other(format!("async_tiff: from_epsg {epsg}: {e}")))?;
+            sr.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+            ds.set_spatial_ref(&sr)
+                .map_err(|e| Error::Other(format!("async_tiff: set_spatial_ref {epsg}: {e}")))?;
+        }
     }
     {
         let mut wb = ds.rasterband(1).map_err(|e| {
@@ -1058,12 +1063,6 @@ where
             .map_err(|e| Error::Other(format!("async_tiff: write: {e}")))?;
     }
     Ok(dst.to_path_buf())
-}
-
-/// Sentinel for [`stitch_and_write`]: the SR re-open hook is a no-op
-/// placeholder reserved for a follow-up that propagates the source CRS.
-fn window_src_for_sr(_dst: &Path) -> &Path {
-    Path::new("/__async_tiff_sr_noop")
 }
 
 /// Place `tile_data` (in tile pixel-space) into `out_data` at the
@@ -1126,6 +1125,14 @@ fn write_empty_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes the tests that assert on the process-global proj/hint
+    /// counters (`ASYNC_TIFF_CROSS_CRS_PROJ_TAKEN`,
+    /// `ASYNC_TIFF_CACHED_META_HINT_USED`). Their baseline→delta assertions
+    /// are only meaningful under mutual exclusion — mirrors
+    /// `eval_load::PROBE_SOURCE_TEST_LOCK`. Without it the default parallel
+    /// runner interleaves increments across these tests and the deltas race.
+    static ASYNC_TIFF_COUNTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn parse_source_s3_protocol() {
@@ -1304,6 +1311,9 @@ mod tests {
     /// -projwin_srs EPSG:4326` baseline, AND (b) the counter incremented.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cross_crs_crop_uses_async_tiff_path_not_libgdal_fallback() {
+        let _serial = ASYNC_TIFF_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src.tif");
@@ -1381,6 +1391,9 @@ mod tests {
     /// equivalent because both paths use the same proj densify=21 math.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cached_band_metadata_hint_is_used_and_matches_no_hint_output() {
+        let _serial = ASYNC_TIFF_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src.tif");
@@ -1445,6 +1458,9 @@ mod tests {
     /// and the output must still be correct (via the IFD's EPSG path).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hint_epsg_disagreement_with_ifd_is_discarded() {
+        let _serial = ASYNC_TIFF_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering;
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src.tif");
@@ -1707,5 +1723,44 @@ mod tests {
             msg.contains("gs://") || msg.contains("async_tiff") || msg.contains("in_process"),
             "diagnostic must mention scheme or source; got: {msg}"
         );
+    }
+
+    /// **Regression (CRS propagation, 2026-06-24)**: the async-tiff stitch
+    /// path MUST tag its output GeoTIFF with the source CRS. Pre-fix, the SR
+    /// re-open was a no-op stub (`window_src_for_sr` → `/__async_tiff_sr_noop`),
+    /// so the output carried a geo_transform but no projection — silently
+    /// de-georeferencing P2-full GeoTIFF deliverables (a CRS-less crop
+    /// propagates epsg=0 through `inspect_first_file` to the final result).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_tiff_output_carries_source_crs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.tif");
+        let dst = tmp.path().join("dst.tif");
+        write_fixture_tiled_cog(&src, 200, 200); // EPSG:32633
+
+        // Native-CRS crop well inside the fixture extent (no reproject),
+        // so the path runs through stitch_and_write.
+        let crop = CropWindow {
+            min_x: 500_500.0,
+            max_y: 5_399_500.0,
+            max_x: 501_000.0,
+            min_y: 5_399_000.0,
+        };
+        download_via_async_tiff_with_crs(src.to_str().unwrap(), &dst, Some(crop), None)
+            .await
+            .expect("async-tiff native-CRS crop must succeed");
+
+        let ds = gdal::Dataset::open(&dst).expect("open async-tiff output");
+        let sr = ds.spatial_ref();
+        assert!(
+            sr.is_ok(),
+            "async-tiff output must carry a spatial reference \
+             (regression: SR stub dropped CRS)"
+        );
+        let auth = sr
+            .unwrap()
+            .auth_code()
+            .expect("output SR must have an authority code");
+        assert_eq!(auth, 32633, "output EPSG must match source COG");
     }
 }
