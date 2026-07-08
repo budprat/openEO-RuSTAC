@@ -66,9 +66,12 @@ mod eval_arrays;
 mod eval_cube_ops;
 mod eval_load;
 mod eval_mask;
+mod eval_aggregate;
+mod eval_classifier;
 mod eval_mask_from_values;
-mod eval_misc;
+mod eval_merge;
 mod eval_ndvi;
+mod eval_resample;
 mod eval_reduce;
 mod identifier;
 mod load_helpers;
@@ -247,6 +250,41 @@ impl GeoExecutor {
         self.crop_offset = offset;
         self.crop_size = size;
         self
+    }
+
+    /// Nanosecond-unique scratch GeoTIFF path: `<scratch_dir>/<stem>_<nanos>.tif`.
+    pub(super) fn scratch_tif(&self, stem: &str) -> PathBuf {
+        self.scratch_dir.join(format!(
+            "{stem}_{}.tif",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    /// Build a minimal single-file `RasterDataset<T>` (1 time, 1 layer, band 1)
+    /// around one local GeoTIFF. `ctx` prefixes the error strings
+    /// (`"{ctx} builder: …"` / `"{ctx} build: …"`).
+    pub(super) fn single_file_dataset<T: orbit_geo::types::RasterType>(
+        &self,
+        path: &Path,
+        ctx: &str,
+    ) -> Result<orbit_geo::RasterDataset<T>, ExecError> {
+        use orbit_geo::types::{BlockSize, ImageResolution};
+        use orbit_geo::{LayerMapping, RasterDatasetBuilder};
+        let mut rds = RasterDatasetBuilder::<T>::from_files(&[path])
+            .map_err(|e| ExecError::Backend(format!("{ctx} builder: {e}")))?
+            .resolution(ImageResolution { x: 10.0, y: -10.0 })
+            .block_size(BlockSize { rows: self.crop_size as usize, cols: self.crop_size as usize })
+            .build()
+            .map_err(|e| ExecError::Backend(format!("{ctx} build: {e}")))?;
+        rds.metadata.shape.times = 1;
+        rds.metadata.shape.layers = 1;
+        rds.layer_mappings = vec![LayerMapping {
+            source: path.to_path_buf(), time_pos: 0, layer_pos: 0, band: 1,
+        }];
+        Ok(rds)
     }
 
     fn parse_graph(&self, body: &Value) -> Result<eo_process::ProcessGraph, ExecError> {
