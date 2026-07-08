@@ -8,7 +8,7 @@
 //! first argument so no Arc cycle exists between GeoExecutor → registry →
 //! handler → GeoExecutor. Adding a new openEO process means: write an
 //! `eval_X` method on GeoExecutor, write a unit-struct handler that calls
-//! it, and append one `register` line in [`register_defaults`].
+//! it, and append one entry to the [`DEFAULT_HANDLERS`] table.
 //!
 //! Per the project's bench-first house style (CLAUDE.md §8): dispatching
 //! through `Arc<dyn ProcessHandler>` adds one virtual call per node
@@ -579,100 +579,100 @@ async_handler!(FilterSpatialHandler, eval_filter_spatial);
 // Sync — GDAL reads happen inline like the other aggregate_spatial_* arms.
 sync_handler!(AggregateSpatialHandler, eval_aggregate_spatial);
 
-/// Wire every default openEO process into `registry`. Mirrors the
-/// pre-A2 match arm one-to-one — adding a process here is the ONLY
-/// place that needs to change.
-pub fn register_defaults(registry: &mut ProcessRegistry) {
+/// Factory producing one handler instance for the declarative table below.
+type HandlerFactory = fn() -> Arc<dyn ProcessHandler>;
+
+/// Declarative (name, handler) table of every default openEO process.
+/// Mirrors the pre-A2 match arm one-to-one — adding a process here is the
+/// ONLY registry change needed (plus a `process_catalog.rs` entry; the
+/// `registry_matches_process_catalog` test keeps the two in lock-step).
+const DEFAULT_HANDLERS: &[(&str, HandlerFactory)] = &[
     // Cube pipeline.
-    registry.register("load_collection", Arc::new(LoadCollectionHandler));
-    registry.register("ndvi", Arc::new(NdviHandler));
-    registry.register("mask", Arc::new(MaskHandler));
-    registry.register("mask_from_values", Arc::new(MaskFromValuesHandler));
-    registry.register("mask_scl_dilation", Arc::new(MaskSclDilationHandler));
-    registry.register("reduce_dimension", Arc::new(ReduceDimensionHandler));
-    registry.register("apply", Arc::new(ApplyHandler));
-    registry.register("save_result", Arc::new(SaveResultHandler));
-
+    ("load_collection", || Arc::new(LoadCollectionHandler)),
+    ("ndvi", || Arc::new(NdviHandler)),
+    ("mask", || Arc::new(MaskHandler)),
+    ("mask_from_values", || Arc::new(MaskFromValuesHandler)),
+    ("mask_scl_dilation", || Arc::new(MaskSclDilationHandler)),
+    ("reduce_dimension", || Arc::new(ReduceDimensionHandler)),
+    ("apply", || Arc::new(ApplyHandler)),
+    ("save_result", || Arc::new(SaveResultHandler)),
     // Orbit extensions (synchronous).
-    registry.register("resample_spatial", Arc::new(ResampleSpatialHandler));
-    registry.register("zonal_histogram", Arc::new(ZonalHistogramHandler));
-    registry.register(
-        "aggregate_spatial_polygon",
-        Arc::new(AggregateSpatialPolygonHandler),
-    );
-    registry.register(
-        "aggregate_spatial_point",
-        Arc::new(AggregateSpatialPointHandler),
-    );
-    registry.register("merge_cubes", Arc::new(MergeCubesHandler));
-    registry.register("aggregate_spatial", Arc::new(AggregateSpatialHandler));
-    registry.register("fit_classifier", Arc::new(FitClassifierHandler));
-    registry.register("predict_classifier", Arc::new(PredictClassifierHandler));
-
+    ("resample_spatial", || Arc::new(ResampleSpatialHandler)),
+    ("zonal_histogram", || Arc::new(ZonalHistogramHandler)),
+    ("aggregate_spatial_polygon", || Arc::new(AggregateSpatialPolygonHandler)),
+    ("aggregate_spatial_point", || Arc::new(AggregateSpatialPointHandler)),
+    ("merge_cubes", || Arc::new(MergeCubesHandler)),
+    ("aggregate_spatial", || Arc::new(AggregateSpatialHandler)),
+    ("fit_classifier", || Arc::new(FitClassifierHandler)),
+    ("predict_classifier", || Arc::new(PredictClassifierHandler)),
     // Arithmetic.
-    registry.register("add", Arc::new(AddHandler));
-    registry.register("subtract", Arc::new(SubtractHandler));
-    registry.register("multiply", Arc::new(MultiplyHandler));
-    registry.register("divide", Arc::new(DivideHandler));
-
+    ("add", || Arc::new(AddHandler)),
+    ("subtract", || Arc::new(SubtractHandler)),
+    ("multiply", || Arc::new(MultiplyHandler)),
+    ("divide", || Arc::new(DivideHandler)),
     // Filters (metadata-tagging passthroughs).
-    registry.register("filter_temporal", Arc::new(FilterTemporalHandler));
-    registry.register("filter_spatial", Arc::new(FilterSpatialHandler));
-    registry.register("filter_bbox", Arc::new(FilterBboxHandler));
-
+    ("filter_temporal", || Arc::new(FilterTemporalHandler)),
+    ("filter_spatial", || Arc::new(FilterSpatialHandler)),
+    ("filter_bbox", || Arc::new(FilterBboxHandler)),
     // Cube-metadata ops (openEO 1.3.0 spec — 2026-05-25).
-    registry.register("filter_bands", Arc::new(FilterBandsHandler));
-    registry.register("rename_labels", Arc::new(RenameLabelsHandler));
-    registry.register("add_dimension", Arc::new(AddDimensionHandler));
-    registry.register("drop_dimension", Arc::new(DropDimensionHandler));
-
+    ("filter_bands", || Arc::new(FilterBandsHandler)),
+    ("rename_labels", || Arc::new(RenameLabelsHandler)),
+    ("add_dimension", || Arc::new(AddDimensionHandler)),
+    ("drop_dimension", || Arc::new(DropDimensionHandler)),
     // Standalone scalar math (openEO 1.3.0 spec — 2026-05-25).
-    registry.register("absolute", Arc::new(AbsoluteHandler));
-    registry.register("sqrt", Arc::new(SqrtHandler));
-    registry.register("exp", Arc::new(ExpHandler));
-    registry.register("ln", Arc::new(LnHandler));
-    registry.register("log", Arc::new(LogHandler));
-    registry.register("power", Arc::new(PowerHandler));
-    registry.register("sgn", Arc::new(SgnHandler));
-    registry.register("floor", Arc::new(FloorHandler));
-    registry.register("ceil", Arc::new(CeilHandler));
-    registry.register("int", Arc::new(IntHandler));
-    registry.register("round", Arc::new(RoundHandler));
-    registry.register("mod", Arc::new(ModHandler));
-    registry.register("clip", Arc::new(ClipHandler));
-    registry.register("normalized_difference", Arc::new(NormalizedDifferenceHandler));
+    ("absolute", || Arc::new(AbsoluteHandler)),
+    ("sqrt", || Arc::new(SqrtHandler)),
+    ("exp", || Arc::new(ExpHandler)),
+    ("ln", || Arc::new(LnHandler)),
+    ("log", || Arc::new(LogHandler)),
+    ("power", || Arc::new(PowerHandler)),
+    ("sgn", || Arc::new(SgnHandler)),
+    ("floor", || Arc::new(FloorHandler)),
+    ("ceil", || Arc::new(CeilHandler)),
+    ("int", || Arc::new(IntHandler)),
+    ("round", || Arc::new(RoundHandler)),
+    ("mod", || Arc::new(ModHandler)),
+    ("clip", || Arc::new(ClipHandler)),
+    ("normalized_difference", || Arc::new(NormalizedDifferenceHandler)),
     // Trigonometry.
-    registry.register("cos", Arc::new(CosHandler));
-    registry.register("sin", Arc::new(SinHandler));
-    registry.register("tan", Arc::new(TanHandler));
-    registry.register("arccos", Arc::new(ArccosHandler));
-    registry.register("arcsin", Arc::new(ArcsinHandler));
-    registry.register("arctan", Arc::new(ArctanHandler));
-    registry.register("arctan2", Arc::new(Arctan2Handler));
+    ("cos", || Arc::new(CosHandler)),
+    ("sin", || Arc::new(SinHandler)),
+    ("tan", || Arc::new(TanHandler)),
+    ("arccos", || Arc::new(ArccosHandler)),
+    ("arcsin", || Arc::new(ArcsinHandler)),
+    ("arctan", || Arc::new(ArctanHandler)),
+    ("arctan2", || Arc::new(Arctan2Handler)),
     // Comparison (→ boolean).
-    registry.register("eq", Arc::new(EqHandler));
-    registry.register("neq", Arc::new(NeqHandler));
-    registry.register("gt", Arc::new(GtHandler));
-    registry.register("gte", Arc::new(GteHandler));
-    registry.register("lt", Arc::new(LtHandler));
-    registry.register("lte", Arc::new(LteHandler));
-    registry.register("between", Arc::new(BetweenHandler));
+    ("eq", || Arc::new(EqHandler)),
+    ("neq", || Arc::new(NeqHandler)),
+    ("gt", || Arc::new(GtHandler)),
+    ("gte", || Arc::new(GteHandler)),
+    ("lt", || Arc::new(LtHandler)),
+    ("lte", || Arc::new(LteHandler)),
+    ("between", || Arc::new(BetweenHandler)),
     // Logical (→ boolean).
-    registry.register("and", Arc::new(AndHandler));
-    registry.register("or", Arc::new(OrHandler));
-    registry.register("xor", Arc::new(XorHandler));
-    registry.register("not", Arc::new(NotHandler));
-
+    ("and", || Arc::new(AndHandler)),
+    ("or", || Arc::new(OrHandler)),
+    ("xor", || Arc::new(XorHandler)),
+    ("not", || Arc::new(NotHandler)),
     // Array processes (openEO 1.3.0 spec — 2026-05-25).
-    registry.register("array_element", Arc::new(ArrayElementHandler));
-    registry.register("array_create", Arc::new(ArrayCreateHandler));
-    registry.register("array_concat", Arc::new(ArrayConcatHandler));
-    registry.register("array_append", Arc::new(ArrayAppendHandler));
-    registry.register("array_contains", Arc::new(ArrayContainsHandler));
-    registry.register("array_find", Arc::new(ArrayFindHandler));
-    registry.register("count", Arc::new(CountHandler));
-    registry.register("order", Arc::new(OrderHandler));
-    registry.register("sort", Arc::new(SortHandler));
+    ("array_element", || Arc::new(ArrayElementHandler)),
+    ("array_create", || Arc::new(ArrayCreateHandler)),
+    ("array_concat", || Arc::new(ArrayConcatHandler)),
+    ("array_append", || Arc::new(ArrayAppendHandler)),
+    ("array_contains", || Arc::new(ArrayContainsHandler)),
+    ("array_find", || Arc::new(ArrayFindHandler)),
+    ("count", || Arc::new(CountHandler)),
+    ("order", || Arc::new(OrderHandler)),
+    ("sort", || Arc::new(SortHandler)),
+];
+
+/// Wire every default openEO process into `registry` from the
+/// [`DEFAULT_HANDLERS`] table.
+pub fn register_defaults(registry: &mut ProcessRegistry) {
+    for &(name, factory) in DEFAULT_HANDLERS {
+        registry.register(name, factory());
+    }
 }
 
 // ---------------------------------------------------------------------
