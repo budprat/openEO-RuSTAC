@@ -49,7 +49,7 @@ cargo build -p orbit-openeo --features geo-kernel
 ### 2.3 Test
 
 ```bash
-cargo test -p orbit-geo --lib                                    # 134 tests
+cargo test -p orbit-geo --lib                                    # 143 tests (default features; 164 with --features async-tiff)
 cargo test -p orbit-openeo --features geo-kernel --lib           # 543 tests (hermetic; no synthetic-S2 fixtures)
 cargo test -p orbit-openeo --features geo-kernel --test ndvi_mean_time_e2e             # 3 integration tests
 cargo test -p orbit-openeo --features geo-kernel --test complex_pipeline_verification  # 4 integration tests
@@ -57,7 +57,7 @@ cargo test -p orbit-openeo --features geo-kernel --test mask_from_values_e2e    
 cargo test -p orbit-openeo --features geo-kernel --test apply_callback_e2e             # 3 integration tests
 ```
 
-Aggregate: **~690 tests, 0 failed** across orbit-geo lib (134) + orbit-openeo
+Aggregate: **~699 tests, 0 failed** across orbit-geo lib (143) + orbit-openeo
 lib (543) + 4 integration test files (13). If `orbit-geo` shows 0 passed too,
 re-run with `--lib` explicitly — `cargo test -p orbit-geo` alone runs the
 default harness which can be empty for the bin target.
