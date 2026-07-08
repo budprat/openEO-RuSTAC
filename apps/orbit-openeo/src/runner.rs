@@ -285,6 +285,95 @@ pub fn map_not_found(err: JobError) -> RunOutcome {
     RunOutcome::StoreError(err.to_string())
 }
 
+/// Returned by [`start_supervised`] when the job-concurrency cap is
+/// exhausted; the HTTP caller maps this to `503 QueueFull`.
+#[derive(Debug)]
+pub struct QueueFull;
+
+/// Launch a job under supervision (extracted from `routes::jobs`).
+///
+/// **P0-5 / P1-9 (audit-fix 2026-06-03)**: acquires a permit before
+/// spawning so concurrent requests can't fork-bomb the runtime. We use
+/// `try_acquire_owned` (non-blocking) so that when `job_sem` is exhausted
+/// the caller gets an immediate [`QueueFull`] (→ `503`) instead of an
+/// unbounded queue of waiters. The permit is moved INTO the supervisor
+/// task below and is released only when `run_job` actually completes —
+/// previously it was bound to the handler's stack and dropped on return
+/// (microseconds), so the cap was never enforced (the spawned job outlived
+/// the permit).
+pub fn start_supervised(
+    state: &crate::AppState,
+    job_id: String,
+    user_id: String,
+    body: Value,
+) -> Result<(), QueueFull> {
+    let sem = state.job_sem.clone();
+    let permit = match sem.try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return Err(QueueFull),
+    };
+    let runner = DefaultRunner {
+        store: state.jobs.clone(),
+        executor: state.executor.clone(),
+        bus: state.events.clone(),
+        files: state.files.clone(),
+        metrics: state.metrics.clone(),
+    };
+    // Supervisor task: owns the permit for the job's FULL lifetime (it awaits
+    // the inner run_job handle), races it against a cancel signal, and converts
+    // a panic into a clean `Error` transition + log. Registered in the job
+    // registry so `DELETE /results` can cancel it and graceful shutdown can
+    // drain it. (audit-fix 2026-06-03 — permit lifetime, panic supervision,
+    // cooperative cancellation, drain.)
+    let store_for_super = state.jobs.clone();
+    let registry = state.job_registry.clone();
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    let cancel_for_task = cancel.clone();
+    let jid = job_id.clone();
+    let handle = tokio::spawn(async move {
+        let _permit = permit; // released only when the job completes or cancels
+        let mut inner = runner.spawn(jid.clone(), user_id, body);
+        tokio::select! {
+            // Cooperative cancellation via DELETE /jobs/{id}/results. Aborts
+            // the inner run_job at its next await point (a spawn_blocking GDAL
+            // call already in flight finishes detached, its result discarded).
+            _ = cancel_for_task.notified() => {
+                inner.abort();
+                tracing::info!(job_id = %jid, "job cancelled via DELETE /results");
+                if let Ok(rec) = store_for_super.get(&jid).await {
+                    if !matches!(
+                        rec.status,
+                        JobStatus::Finished | JobStatus::Error | JobStatus::Canceled
+                    ) {
+                        let _ = store_for_super.set_status(&jid, JobStatus::Canceled).await;
+                    }
+                }
+            }
+            joined = &mut inner => {
+                if let Err(join_err) = joined {
+                    if !join_err.is_cancelled() {
+                        tracing::error!(job_id = %jid, error = %join_err, "run_job task panicked; marking job Error");
+                        if let Ok(rec) = store_for_super.get(&jid).await {
+                            if !matches!(
+                                rec.status,
+                                JobStatus::Finished | JobStatus::Error | JobStatus::Canceled
+                            ) {
+                                let _ = store_for_super.set_status(&jid, JobStatus::Error).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        registry.deregister(&jid);
+    });
+    // Register synchronously (no await between spawn and here) so the
+    // supervisor — not polled until the spawner yields — cannot deregister
+    // before this insert.
+    state.job_registry.register(job_id, cancel, handle);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +595,193 @@ mod tests {
         assert_eq!(default_asset_name("application/octet-stream"), "result.bin");
         // content-type parameters (`; charset=utf-8`) should not bleed in.
         assert_eq!(default_asset_name("application/json; charset=utf-8"), "result.json");
+    }
+
+    // ---- audit-fix QW2: semaphore permit is held for the job's lifetime ----
+    // HTTP-level tests for `start_supervised`, driven through the jobs routes
+    // (moved here from `routes::jobs` along with the supervisor machinery).
+
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    /// Executor that blocks inside `run_sync` until a gate is released, so a
+    /// started job stays in-flight (and its permit held) while the test fires
+    /// a second start request.
+    struct GatedExecutor {
+        gate: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl ProcessGraphExecutor for GatedExecutor {
+        async fn run_sync(
+            &self,
+            _body: &Value,
+        ) -> Result<crate::executor::SyncResult, crate::executor::ExecError> {
+            self.gate.notified().await;
+            Ok(crate::executor::SyncResult::json(&serde_json::json!({"ok": true})))
+        }
+        async fn enqueue(&self, _body: &Value) -> Result<String, crate::executor::ExecError> {
+            Ok("noop".into())
+        }
+    }
+
+    fn graph_body() -> &'static str {
+        r#"{
+            "process": {
+                "process_graph": {
+                    "load1": {
+                        "process_id": "load_collection",
+                        "arguments": { "id": "SENTINEL2_L2A" }
+                    },
+                    "save": {
+                        "process_id": "save_result",
+                        "arguments": { "data": { "from_node": "load1" } },
+                        "result": true
+                    }
+                }
+            },
+            "title": "test job",
+            "description": "smoke test"
+        }"#
+    }
+
+    fn jobs_app(state: &crate::AppState) -> axum::Router {
+        axum::Router::new()
+            .merge(crate::routes::jobs::router())
+            .with_state(state.clone())
+    }
+
+    async fn create_job(app: &axum::Router) -> String {
+        let created = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(graph_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        created
+            .headers()
+            .get("openeo-identifier")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn start_job(app: &axum::Router, id: &str) -> axum::http::StatusCode {
+        app.clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/jobs/{id}/results"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_processing_holds_permit_until_job_finishes() {
+        // concurrency = 1: once one job is running, the next start must 503.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let exec = Arc::new(GatedExecutor { gate: gate.clone() })
+            as Arc<dyn ProcessGraphExecutor>;
+        let state = crate::AppStateBuilder::new()
+            .with_executor(exec)
+            .with_job_concurrency(1)
+            .build();
+        let app = jobs_app(&state);
+
+        let j1 = create_job(&app).await;
+        let j2 = create_job(&app).await;
+
+        // Start j1 — acquires the only permit synchronously, then blocks in run_sync.
+        assert_eq!(start_job(&app, &j1).await, 202);
+        // Start j2 — permit is still held by j1's supervisor task → QueueFull.
+        assert_eq!(
+            start_job(&app, &j2).await,
+            503,
+            "second start must 503 while the only permit is held by the running job"
+        );
+
+        // Release j1: `Notify::notify_waiters()` does NOT buffer, so signal
+        // repeatedly until j1's run_sync has actually parked and woken and the
+        // job reaches a terminal state (proving its permit was returned).
+        let mut j1_done = false;
+        for _ in 0..100 {
+            gate.notify_waiters();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Ok(r) = state.jobs.get(&j1).await {
+                if matches!(r.status, JobStatus::Finished | JobStatus::Error) {
+                    j1_done = true;
+                    break;
+                }
+            }
+        }
+        assert!(j1_done, "j1 should reach a terminal state once the gate is released");
+
+        // Permit is now free → j2 can start.
+        assert_eq!(
+            start_job(&app, &j2).await,
+            202,
+            "permit must be released after the first job completes"
+        );
+        gate.notify_waiters(); // let j2 drain
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_results_cancels_running_job() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let exec = Arc::new(GatedExecutor { gate: gate.clone() })
+            as Arc<dyn ProcessGraphExecutor>;
+        let state = crate::AppStateBuilder::new()
+            .with_executor(exec)
+            .with_job_concurrency(4)
+            .build();
+        let app = jobs_app(&state);
+
+        let j = create_job(&app).await;
+        assert_eq!(start_job(&app, &j).await, 202);
+        // Wait until it is running (blocked in run_sync) and registered.
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if state.job_registry.in_flight() >= 1 {
+                break;
+            }
+        }
+
+        // DELETE /jobs/{id}/results = cancel.
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/jobs/{j}/results"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 204);
+
+        // The job transitions to Canceled.
+        let mut canceled = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if let Ok(r) = state.jobs.get(&j).await {
+                if r.status == JobStatus::Canceled {
+                    canceled = true;
+                    break;
+                }
+            }
+        }
+        gate.notify_waiters();
+        assert!(canceled, "DELETE /results must transition the job to Canceled");
     }
 }

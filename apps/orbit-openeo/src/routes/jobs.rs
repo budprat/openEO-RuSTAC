@@ -48,6 +48,26 @@ pub fn router() -> Router<AppState> {
         .route("/jobs/{job_id}/results/{asset_name}", get(download_asset))
 }
 
+/// Map a [`JobError`] onto the shared openEO error envelope: `NotFound` →
+/// 404 `JobNotFound` (with a `message` naming the job when `job_id` is
+/// given), anything else → 500 `Internal`.
+fn job_error_response(err: JobError, job_id: Option<&str>) -> axum::response::Response {
+    match err {
+        JobError::NotFound(_) => {
+            let body = match job_id {
+                Some(id) => json!({ "code": "JobNotFound", "message": format!("job '{id}' not found") }),
+                None => json!({ "code": "JobNotFound" }),
+            };
+            (StatusCode::NOT_FOUND, Json(body)).into_response()
+        }
+        e => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "code": "Internal", "message": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 /// `GET /jobs/{job_id}/logs` — openEO per-job log messages. We do not yet
 /// persist structured per-job logs (runner emits via `tracing`), so this
 /// returns an empty, spec-shaped `LogEntries` envelope (`logs` + `links`)
@@ -63,16 +83,7 @@ async fn job_logs(
             Json(json!({ "logs": logs, "links": [] })),
         )
             .into_response(),
-        Err(JobError::NotFound(_)) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "code": "JobNotFound", "message": format!("job '{job_id}' not found") })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "code": "Internal", "message": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => job_error_response(e, Some(&job_id)),
     }
 }
 
@@ -189,16 +200,7 @@ async fn get_job(
 ) -> impl IntoResponse {
     match state.jobs.get(&job_id).await {
         Ok(rec) => (StatusCode::OK, Json(rec.to_openeo_json())).into_response(),
-        Err(JobError::NotFound(_)) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "code": "JobNotFound", "message": format!("job '{job_id}' not found") })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "code": "Internal", "message": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => job_error_response(e, Some(&job_id)),
     }
 }
 
@@ -217,16 +219,7 @@ async fn update_job(
         .map(str::to_string);
     match state.jobs.set_metadata(&job_id, title, description).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(JobError::NotFound(_)) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "code": "JobNotFound" })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "code": "Internal", "message": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => job_error_response(e, None),
     }
 }
 
@@ -240,16 +233,7 @@ async fn delete_job(
     // it was not.
     match state.jobs.delete(&job_id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(JobError::NotFound(_)) => (
-            StatusCode::NOT_FOUND,
-            Json(json!({ "code": "JobNotFound", "message": format!("job '{job_id}' not found") })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "code": "Internal", "message": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => job_error_response(e, Some(&job_id)),
     }
 }
 
@@ -264,20 +248,7 @@ async fn estimate_job(
 ) -> impl IntoResponse {
     let rec = match state.jobs.get(&job_id).await {
         Ok(r) => r,
-        Err(JobError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "code": "JobNotFound", "message": format!("job '{job_id}' not found") })),
-            )
-                .into_response()
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "code": "Internal", "message": e.to_string() })),
-            )
-                .into_response()
-        }
+        Err(e) => return job_error_response(e, Some(&job_id)),
     };
     let size: u64 = rec.assets.iter().map(|a| a.size).sum();
     let secs = rec.updated.saturating_sub(rec.created);
@@ -299,16 +270,7 @@ async fn start_processing(
 ) -> impl IntoResponse {
     let rec = match state.jobs.get(&job_id).await {
         Ok(r) => r,
-        Err(JobError::NotFound(_)) => {
-            return (StatusCode::NOT_FOUND, Json(json!({ "code": "JobNotFound" }))).into_response()
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "code": "Internal", "message": e.to_string() })),
-            )
-                .into_response()
-        }
+        Err(e) => return job_error_response(e, None),
     };
 
     // **Idempotent start (audit-fix 2026-06-03)**: re-`POST`ing results for a
@@ -327,91 +289,20 @@ async fn start_processing(
             .into_response();
     }
 
-    // **P0-5 / P1-9 (audit-fix 2026-06-03)**: acquire a permit before
-    // spawning so concurrent requests can't fork-bomb the runtime. We use
-    // `try_acquire_owned` (non-blocking) so that when `job_sem` is exhausted
-    // the caller gets an immediate `503 QueueFull` instead of an unbounded
-    // queue of waiters. The permit is moved INTO the supervisor task below
-    // and is released only when `run_job` actually completes — previously it
-    // was bound to this handler's stack and dropped on return (microseconds),
-    // so the cap was never enforced (the spawned job outlived the permit).
-    let sem = state.job_sem.clone();
-    let permit = match sem.try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "code": "QueueFull",
-                    "message": "maximum concurrent jobs reached; retry later"
-                })),
-            )
-                .into_response();
-        }
-    };
-    let runner = runner::DefaultRunner {
-        store: state.jobs.clone(),
-        executor: state.executor.clone(),
-        bus: state.events.clone(),
-        files: state.files.clone(),
-        metrics: state.metrics.clone(),
-    };
-    use crate::runner::JobRunner;
-    // Supervisor task: owns the permit for the job's FULL lifetime (it awaits
-    // the inner run_job handle), races it against a cancel signal, and converts
-    // a panic into a clean `Error` transition + log. Registered in the job
-    // registry so `DELETE /results` can cancel it and graceful shutdown can
-    // drain it. (audit-fix 2026-06-03 — permit lifetime, panic supervision,
-    // cooperative cancellation, drain.)
-    let store_for_super = state.jobs.clone();
-    let registry = state.job_registry.clone();
-    let cancel = std::sync::Arc::new(tokio::sync::Notify::new());
-    let cancel_for_task = cancel.clone();
-    let jid = job_id.clone();
-    let uid = rec.user_id.clone();
-    let body = rec.process.clone();
-    let handle = tokio::spawn(async move {
-        let _permit = permit; // released only when the job completes or cancels
-        let mut inner = runner.spawn(jid.clone(), uid, body);
-        tokio::select! {
-            // Cooperative cancellation via DELETE /jobs/{id}/results. Aborts
-            // the inner run_job at its next await point (a spawn_blocking GDAL
-            // call already in flight finishes detached, its result discarded).
-            _ = cancel_for_task.notified() => {
-                inner.abort();
-                tracing::info!(job_id = %jid, "job cancelled via DELETE /results");
-                if let Ok(rec) = store_for_super.get(&jid).await {
-                    if !matches!(
-                        rec.status,
-                        JobStatus::Finished | JobStatus::Error | JobStatus::Canceled
-                    ) {
-                        let _ = store_for_super.set_status(&jid, JobStatus::Canceled).await;
-                    }
-                }
-            }
-            joined = &mut inner => {
-                if let Err(join_err) = joined {
-                    if !join_err.is_cancelled() {
-                        tracing::error!(job_id = %jid, error = %join_err, "run_job task panicked; marking job Error");
-                        if let Ok(rec) = store_for_super.get(&jid).await {
-                            if !matches!(
-                                rec.status,
-                                JobStatus::Finished | JobStatus::Error | JobStatus::Canceled
-                            ) {
-                                let _ = store_for_super.set_status(&jid, JobStatus::Error).await;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        registry.deregister(&jid);
-    });
-    // Register synchronously (no await between spawn and here) so the
-    // supervisor — not polled until this handler yields — cannot deregister
-    // before this insert.
-    state.job_registry.register(job_id.clone(), cancel, handle);
-    StatusCode::ACCEPTED.into_response()
+    // Supervision (permit acquisition, cancellation, panic handling, job
+    // registry) lives in `runner::start_supervised` — this handler only maps
+    // the outcome to HTTP.
+    match runner::start_supervised(&state, job_id, rec.user_id, rec.process) {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(runner::QueueFull) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "code": "QueueFull",
+                "message": "maximum concurrent jobs reached; retry later"
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_results(
@@ -420,16 +311,7 @@ async fn get_results(
 ) -> impl IntoResponse {
     let rec = match state.jobs.get(&job_id).await {
         Ok(r) => r,
-        Err(JobError::NotFound(_)) => {
-            return (StatusCode::NOT_FOUND, Json(json!({ "code": "JobNotFound" }))).into_response()
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "code": "Internal", "message": e.to_string() })),
-            )
-                .into_response()
-        }
+        Err(e) => return job_error_response(e, None),
     };
     if rec.status != JobStatus::Finished {
         return (
@@ -492,20 +374,7 @@ async fn download_asset(
     // arbitrary file-store contents).
     let rec = match state.jobs.get(&job_id).await {
         Ok(r) => r,
-        Err(JobError::NotFound(_)) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(json!({ "code": "JobNotFound" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "code": "Internal", "message": e.to_string() })),
-            )
-                .into_response();
-        }
+        Err(e) => return job_error_response(e, None),
     };
     let asset = match rec.assets.iter().find(|a| a.name == asset_name) {
         Some(a) => a.clone(),
@@ -563,14 +432,7 @@ async fn discard_results(
             }
             StatusCode::NO_CONTENT.into_response()
         }
-        Err(JobError::NotFound(_)) => {
-            (StatusCode::NOT_FOUND, Json(json!({ "code": "JobNotFound" }))).into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "code": "Internal", "message": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => job_error_response(e, None),
     }
 }
 
@@ -1124,8 +986,6 @@ mod tests {
         assert_eq!(v["code"], "JobNotFound");
     }
 
-    // ---- audit-fix QW2: semaphore permit is held for the job's lifetime ----
-
     /// Executor that blocks inside `run_sync` until a gate is released, so a
     /// started job stays in-flight (and its permit held) while the test fires
     /// a second start request.
@@ -1185,55 +1045,6 @@ mod tests {
             .status()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn start_processing_holds_permit_until_job_finishes() {
-        // concurrency = 1: once one job is running, the next start must 503.
-        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
-        let exec = std::sync::Arc::new(SlowExecutor { gate: gate.clone() })
-            as std::sync::Arc<dyn crate::executor::ProcessGraphExecutor>;
-        let state = AppStateBuilder::new()
-            .with_executor(exec)
-            .with_job_concurrency(1)
-            .build();
-        let app = Router::new().merge(router()).with_state(state.clone());
-
-        let j1 = create_job(&app).await;
-        let j2 = create_job(&app).await;
-
-        // Start j1 — acquires the only permit synchronously, then blocks in run_sync.
-        assert_eq!(start_job(&app, &j1).await, 202);
-        // Start j2 — permit is still held by j1's supervisor task → QueueFull.
-        assert_eq!(
-            start_job(&app, &j2).await,
-            503,
-            "second start must 503 while the only permit is held by the running job"
-        );
-
-        // Release j1: `Notify::notify_waiters()` does NOT buffer, so signal
-        // repeatedly until j1's run_sync has actually parked and woken and the
-        // job reaches a terminal state (proving its permit was returned).
-        let mut j1_done = false;
-        for _ in 0..100 {
-            gate.notify_waiters();
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if let Ok(r) = state.jobs.get(&j1).await {
-                if matches!(r.status, JobStatus::Finished | JobStatus::Error) {
-                    j1_done = true;
-                    break;
-                }
-            }
-        }
-        assert!(j1_done, "j1 should reach a terminal state once the gate is released");
-
-        // Permit is now free → j2 can start.
-        assert_eq!(
-            start_job(&app, &j2).await,
-            202,
-            "permit must be released after the first job completes"
-        );
-        gate.notify_waiters(); // let j2 drain
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn patch_job_persists_title_and_description() {
         let state = AppStateBuilder::new().build();
@@ -1275,56 +1086,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), 404);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn delete_results_cancels_running_job() {
-        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
-        let exec = std::sync::Arc::new(SlowExecutor { gate: gate.clone() })
-            as std::sync::Arc<dyn crate::executor::ProcessGraphExecutor>;
-        let state = AppStateBuilder::new()
-            .with_executor(exec)
-            .with_job_concurrency(4)
-            .build();
-        let app = Router::new().merge(router()).with_state(state.clone());
-
-        let j = create_job(&app).await;
-        assert_eq!(start_job(&app, &j).await, 202);
-        // Wait until it is running (blocked in run_sync) and registered.
-        for _ in 0..50 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if state.job_registry.in_flight() >= 1 {
-                break;
-            }
-        }
-
-        // DELETE /jobs/{id}/results = cancel.
-        let resp = app
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/jobs/{j}/results"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 204);
-
-        // The job transitions to Canceled.
-        let mut canceled = false;
-        for _ in 0..50 {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            if let Ok(r) = state.jobs.get(&j).await {
-                if r.status == JobStatus::Canceled {
-                    canceled = true;
-                    break;
-                }
-            }
-        }
-        gate.notify_waiters();
-        assert!(canceled, "DELETE /results must transition the job to Canceled");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
