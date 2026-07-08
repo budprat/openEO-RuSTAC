@@ -71,6 +71,7 @@ mod eval_misc;
 mod eval_ndvi;
 mod eval_reduce;
 mod identifier;
+mod load_helpers;
 mod registry;
 mod stac;
 mod sub_graph;
