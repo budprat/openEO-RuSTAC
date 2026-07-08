@@ -416,6 +416,50 @@ impl std::fmt::Debug for SqliteJobStore {
     }
 }
 
+/// One `jobs` row exactly as stored. Column names and order are defined
+/// once here (`COLUMNS` + the field list); decoding the JSON/text columns
+/// into a [`JobRecord`] happens in [`JobRow::into_record`].
+#[derive(sqlx::FromRow)]
+struct JobRow {
+    id: String,
+    user_id: String,
+    title: Option<String>,
+    description: Option<String>,
+    process: String,
+    status: String,
+    progress: Option<f64>,
+    created: i64,
+    updated: i64,
+    assets: String,
+}
+
+impl JobRow {
+    /// SELECT list matching the struct fields.
+    const COLUMNS: &'static str =
+        "id, user_id, title, description, process, status, progress, created, updated, assets";
+
+    fn into_record(self) -> Result<JobRecord, JobError> {
+        let process: Value = serde_json::from_str(&self.process)
+            .map_err(|e| JobError::Backend(format!("process json: {e}")))?;
+        let status: JobStatus = serde_json::from_str(&format!("\"{}\"", self.status))
+            .map_err(|e| JobError::Backend(format!("status: {e}")))?;
+        let assets: Vec<JobAsset> = serde_json::from_str(&self.assets)
+            .map_err(|e| JobError::Backend(format!("assets: {e}")))?;
+        Ok(JobRecord {
+            id: self.id,
+            user_id: self.user_id,
+            title: self.title,
+            description: self.description,
+            process,
+            status,
+            progress: self.progress,
+            created: self.created as u64,
+            updated: self.updated as u64,
+            assets,
+        })
+    }
+}
+
 impl SqliteJobStore {
     /// Open or create the store at the given sqlite URL. Examples:
     ///   `sqlite::memory:`       — in-process, no disk
@@ -484,30 +528,50 @@ impl SqliteJobStore {
             .unwrap_or(0)
     }
 
-    fn row_to_record(
-        id: String,
-        user_id: String,
-        title: Option<String>,
-        description: Option<String>,
-        process_json: String,
-        status_str: String,
-        progress: Option<f64>,
-        created: i64,
-        updated: i64,
-        assets_json: String,
-    ) -> Result<JobRecord, JobError> {
-        let process: Value = serde_json::from_str(&process_json)
-            .map_err(|e| JobError::Backend(format!("process json: {e}")))?;
-        let status: JobStatus = serde_json::from_str(&format!("\"{status_str}\""))
-            .map_err(|e| JobError::Backend(format!("status: {e}")))?;
-        let assets: Vec<JobAsset> = serde_json::from_str(&assets_json)
-            .map_err(|e| JobError::Backend(format!("assets: {e}")))?;
-        Ok(JobRecord {
-            id, user_id, title, description, process, status, progress,
-            created: created as u64,
-            updated: updated as u64,
-            assets,
-        })
+    /// Transactional read-modify-write on a JSON-array column (`assets` or
+    /// `logs`): SELECT → decode → `mutate` → encode → UPDATE inside one
+    /// transaction so concurrent appenders don't race. `bump_updated`
+    /// additionally sets the `updated` timestamp (assets do; logs don't).
+    /// `column` is always a compile-time literal, never user input.
+    async fn rmw_json_column<T>(
+        &self,
+        id: &str,
+        column: &str,
+        bump_updated: bool,
+        mutate: impl FnOnce(&mut Vec<T>) + Send,
+    ) -> Result<(), JobError>
+    where
+        T: Serialize + serde::de::DeserializeOwned + Send,
+    {
+        let mut tx = self.pool.begin().await
+            .map_err(|e| JobError::Backend(format!("tx: {e}")))?;
+        let select = format!("SELECT {column} FROM jobs WHERE id = ?");
+        let row: Option<(String,)> = sqlx::query_as(&select)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| JobError::Backend(format!("select {column}: {e}")))?;
+        let (json,) = row.ok_or_else(|| JobError::NotFound(id.into()))?;
+        let mut items: Vec<T> = serde_json::from_str(&json)
+            .map_err(|e| JobError::Backend(format!("decode {column}: {e}")))?;
+        mutate(&mut items);
+        let json = serde_json::to_string(&items)
+            .map_err(|e| JobError::Backend(format!("encode {column}: {e}")))?;
+        let update = if bump_updated {
+            format!("UPDATE jobs SET {column} = ?, updated = ? WHERE id = ?")
+        } else {
+            format!("UPDATE jobs SET {column} = ? WHERE id = ?")
+        };
+        let mut q = sqlx::query(&update).bind(&json);
+        if bump_updated {
+            q = q.bind(Self::now() as i64);
+        }
+        q.bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| JobError::Backend(format!("update {column}: {e}")))?;
+        tx.commit().await.map_err(|e| JobError::Backend(format!("commit: {e}")))?;
+        Ok(())
     }
 }
 
@@ -551,35 +615,26 @@ impl JobStore for SqliteJobStore {
     }
 
     async fn get(&self, id: &str) -> Result<JobRecord, JobError> {
-        let row: Option<(String, String, Option<String>, Option<String>, String, String, Option<f64>, i64, i64, String)> =
-            sqlx::query_as(
-                "SELECT id, user_id, title, description, process, status, progress, created, updated, assets
-                 FROM jobs WHERE id = ?",
-            )
+        let sql = format!("SELECT {} FROM jobs WHERE id = ?", JobRow::COLUMNS);
+        let row: Option<JobRow> = sqlx::query_as(&sql)
             .bind(id)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| JobError::Backend(format!("select: {e}")))?;
-        let (id, user_id, title, description, process_json, status_str, progress, created, updated, assets_json) = row
-            .ok_or_else(|| JobError::NotFound(id.into()))?;
-        Self::row_to_record(id, user_id, title, description, process_json, status_str, progress, created, updated, assets_json)
+        row.ok_or_else(|| JobError::NotFound(id.into()))?.into_record()
     }
 
     async fn list_for_user(&self, user_id: &str) -> Result<Vec<JobRecord>, JobError> {
-        let rows: Vec<(String, String, Option<String>, Option<String>, String, String, Option<f64>, i64, i64, String)> =
-            sqlx::query_as(
-                "SELECT id, user_id, title, description, process, status, progress, created, updated, assets
-                 FROM jobs WHERE user_id = ? ORDER BY created ASC",
-            )
+        let sql = format!(
+            "SELECT {} FROM jobs WHERE user_id = ? ORDER BY created ASC",
+            JobRow::COLUMNS
+        );
+        let rows: Vec<JobRow> = sqlx::query_as(&sql)
             .bind(user_id)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| JobError::Backend(format!("select: {e}")))?;
-        let mut out = Vec::with_capacity(rows.len());
-        for (id, user_id, title, description, process_json, status_str, progress, created, updated, assets_json) in rows {
-            out.push(Self::row_to_record(id, user_id, title, description, process_json, status_str, progress, created, updated, assets_json)?);
-        }
-        Ok(out)
+        rows.into_iter().map(JobRow::into_record).collect()
     }
 
     async fn set_status(&self, id: &str, status: JobStatus) -> Result<(), JobError> {
@@ -650,61 +705,25 @@ impl JobStore for SqliteJobStore {
     }
 
     async fn add_asset(&self, id: &str, asset: JobAsset) -> Result<(), JobError> {
-        // Append-mode: read current assets JSON, push, write back. Atomic
-        // via a transaction so we don't race a concurrent add_asset.
-        let mut tx = self.pool.begin().await
-            .map_err(|e| JobError::Backend(format!("tx: {e}")))?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT assets FROM jobs WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| JobError::Backend(format!("select: {e}")))?;
-        let (assets_json,) = row.ok_or_else(|| JobError::NotFound(id.into()))?;
-        let mut assets: Vec<JobAsset> = serde_json::from_str(&assets_json)
-            .map_err(|e| JobError::Backend(format!("decode assets: {e}")))?;
-        assets.push(asset);
-        let assets_json = serde_json::to_string(&assets)
-            .map_err(|e| JobError::Backend(format!("encode assets: {e}")))?;
-        sqlx::query("UPDATE jobs SET assets = ?, updated = ? WHERE id = ?")
-            .bind(&assets_json)
-            .bind(Self::now() as i64)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| JobError::Backend(format!("update: {e}")))?;
-        tx.commit().await.map_err(|e| JobError::Backend(format!("commit: {e}")))?;
-        Ok(())
+        // Append-mode: transactional RMW on the assets JSON column.
+        self.rmw_json_column(id, "assets", true, move |assets: &mut Vec<JobAsset>| {
+            assets.push(asset);
+        })
+        .await
     }
 
     async fn append_log(&self, id: &str, level: &str, message: &str) -> Result<(), JobError> {
-        // Transactional read-modify-write, mirroring add_asset.
-        let mut tx = self.pool.begin().await
-            .map_err(|e| JobError::Backend(format!("tx: {e}")))?;
-        let row: Option<(String,)> = sqlx::query_as("SELECT logs FROM jobs WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| JobError::Backend(format!("select logs: {e}")))?;
-        let (logs_json,) = row.ok_or_else(|| JobError::NotFound(id.into()))?;
-        let mut logs: Vec<JobLogEntry> = serde_json::from_str(&logs_json)
-            .map_err(|e| JobError::Backend(format!("decode logs: {e}")))?;
-        logs.push(JobLogEntry {
-            id: logs.len().to_string(),
-            level: level.to_string(),
-            message: message.to_string(),
-            time: iso8601(Self::now()),
-        });
-        let logs_json = serde_json::to_string(&logs)
-            .map_err(|e| JobError::Backend(format!("encode logs: {e}")))?;
-        sqlx::query("UPDATE jobs SET logs = ? WHERE id = ?")
-            .bind(&logs_json)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| JobError::Backend(format!("update logs: {e}")))?;
-        tx.commit().await.map_err(|e| JobError::Backend(format!("commit: {e}")))?;
-        Ok(())
+        // Same transactional RMW as add_asset, on the logs column.
+        let (level, message) = (level.to_string(), message.to_string());
+        self.rmw_json_column(id, "logs", false, move |logs: &mut Vec<JobLogEntry>| {
+            logs.push(JobLogEntry {
+                id: logs.len().to_string(),
+                level,
+                message,
+                time: iso8601(Self::now()),
+            });
+        })
+        .await
     }
 
     async fn get_logs(&self, id: &str) -> Result<Vec<JobLogEntry>, JobError> {
