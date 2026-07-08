@@ -331,8 +331,9 @@ async fn open_async_inner(reader: &ObjectReader) -> Result<TIFF> {
     Ok(TIFF::new(ifds, endianness))
 }
 
-/// Returned by [`reproject_decision`] -- describes how to handle the
-/// supplied `crop_crs` w.r.t. the source IFD's native CRS.
+/// Returned by [`reproject_decision`] and [`classify_reproject_from_hint`]
+/// -- describes how to handle the supplied `crop_crs` w.r.t. the source's
+/// native CRS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReprojectAction {
     /// Source and crop CRS already match (or no crop_crs supplied).
@@ -348,44 +349,28 @@ enum ReprojectAction {
     FallbackToInProcess,
 }
 
-/// Hint-driven version of [`ReprojectAction`]. Computed BEFORE opening the
-/// COG using the STAC-derived EPSG, so we can short-circuit incompatible
-/// crop_crs straight to the libgdal fallback without paying the IFD round-trip.
-///
-/// Distinct enum (rather than reusing `ReprojectAction`) because the hint
-/// path doesn't model "source EPSG unknown" — if the hint had no EPSG, we
-/// wouldn't be calling this function. The mapping into `ReprojectAction` is:
-///   `EpsgToEpsg` -> `ReprojectAction::EpsgToEpsg`
-///   `None`       -> `ReprojectAction::None`
-///   `Fallback`   -> `ReprojectAction::FallbackToInProcess` (early return).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HintDecision {
-    /// crop_crs matches the hint EPSG (or no crop_crs supplied). Native path.
-    None,
-    /// crop_crs is a different EPSG. Pre-project bbox via proj.
-    EpsgToEpsg { src_epsg: u16 },
-    /// crop_crs is non-EPSG (PROJ/WKT) — fall back to libgdal pre-open.
-    Fallback,
-}
-
 /// Classify the reproject action using a STAC-provided source EPSG instead
-/// of reading the IFD's GeoKeyDirectory. Same logic as [`reproject_decision`]
-/// but without the IFD dependency, so it can run BEFORE opening the file.
-fn classify_reproject_from_hint(src_epsg: u16, crop_crs: Option<&str>) -> HintDecision {
+/// of reading the IFD's GeoKeyDirectory. Same classification as
+/// [`reproject_decision`] but without the IFD dependency, so it can run
+/// BEFORE opening the file (short-circuiting incompatible crop_crs straight
+/// to the libgdal fallback without paying the IFD round-trip). The hint path
+/// never sees "source EPSG unknown" -- if the hint had no EPSG, this
+/// function isn't called.
+fn classify_reproject_from_hint(src_epsg: u16, crop_crs: Option<&str>) -> ReprojectAction {
     let Some(crs) = crop_crs else {
-        return HintDecision::None;
+        return ReprojectAction::None;
     };
     let trimmed = crs.trim().to_ascii_uppercase();
     if let Some(rest) = trimmed.strip_prefix("EPSG:") {
         if let Ok(asked) = rest.parse::<u16>() {
             return if asked == src_epsg {
-                HintDecision::None
+                ReprojectAction::None
             } else {
-                HintDecision::EpsgToEpsg { src_epsg }
+                ReprojectAction::EpsgToEpsg { src_epsg }
             };
         }
     }
-    HintDecision::Fallback
+    ReprojectAction::FallbackToInProcess
 }
 
 /// Extract the source EPSG from the IFD's GeoKeyDirectory, if present.
@@ -577,7 +562,7 @@ pub async fn download_via_async_tiff_with_crs_and_meta(
     //
     // The result is consumed below the file-open + IFD fetch in place of the
     // post-open `reproject_decision()` call.
-    let hint_decision: Option<HintDecision> = hint
+    let hint_decision: Option<ReprojectAction> = hint
         .and_then(|h| h.epsg)
         .and_then(|src_epsg| {
             // Coerce u32 (STAC width) into u16 (the existing reproject
@@ -586,7 +571,7 @@ pub async fn download_via_async_tiff_with_crs_and_meta(
                 classify_reproject_from_hint(src_epsg_u16, crop_crs)
             })
         });
-    if let Some(HintDecision::Fallback) = hint_decision {
+    if let Some(ReprojectAction::FallbackToInProcess) = hint_decision {
         tracing::debug!(src = %src, crs = ?crop_crs, "async_tiff: hint short-circuit -- non-EPSG / unknown -> in_process fallback (no IFD parse)");
         return crate::providers::download_in_process_with_crs(src, dst, crop, crop_crs);
     }
@@ -595,17 +580,17 @@ pub async fn download_via_async_tiff_with_crs_and_meta(
     // When the hint allows, project the bbox CONCURRENTLY with the IFD fetch.
     // Otherwise, fall back to the original sequential flow (open -> decide ->
     // project) so unhinted callers get identical behaviour.
-    let (tiff, prejected_crop_via_hint): (TIFF, Option<CropWindow>) = match (
+    let (tiff, hint_projected): (TIFF, Option<(CropWindow, u16)>) = match (
         crop,
         hint_decision,
         crop_crs,
     ) {
-        (Some(c), Some(HintDecision::EpsgToEpsg { src_epsg }), Some(user_crs)) => {
+        (Some(c), Some(ReprojectAction::EpsgToEpsg { src_epsg }), Some(user_crs)) => {
             let user_crs_owned = user_crs.to_string();
             let open_fut = open_async_inner(&reader);
             let proj_fut = project_bbox_to_source_crs(c, &user_crs_owned, src_epsg);
             let (tiff_r, proj_r) = tokio::join!(open_fut, proj_fut);
-            (tiff_r?, Some(proj_r?))
+            (tiff_r?, Some((proj_r?, src_epsg)))
         }
         _ => (open_async_inner(&reader).await?, None),
     };
@@ -635,76 +620,75 @@ pub async fn download_via_async_tiff_with_crs_and_meta(
         ASYNC_TIFF_CACHED_META_HINT_USED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    // Cross-CRS handling: classify into one of three cases. EpsgToEpsg uses
+    // Cross-CRS handling: ONE decision. When the hint pre-projected the bbox
+    // (parallel with the IFD fetch, above), it governs; otherwise classify
+    // from the IFD exactly as the unhinted path always did. EpsgToEpsg uses
     // the pure-Rust proj reproject path; FallbackToInProcess defers to libgdal.
-    // When the hint pre-decided AND pre-projected, reuse that result.
+    let decision = match hint_projected {
+        Some((_, src_epsg)) => ReprojectAction::EpsgToEpsg { src_epsg },
+        None => reproject_decision(ifd, crop_crs),
+    };
     let (effective_crop, effective_crs, took_proj_path): (Option<CropWindow>, Option<String>, bool) =
-        match (crop, prejected_crop_via_hint, hint_decision, reproject_decision(ifd, crop_crs)) {
-            // Hint already pre-projected — use it directly.
-            (Some(_), Some(projected), Some(HintDecision::EpsgToEpsg { src_epsg }), _) => {
-                tracing::debug!(
-                    src = %src, src_epsg = %src_epsg,
-                    projected_bbox = ?(projected.min_x, projected.min_y, projected.max_x, projected.max_y),
-                    "async_tiff: cross-CRS crop pre-projected via hint (parallel with IFD fetch)",
-                );
-                (Some(projected), Some(format!("EPSG:{src_epsg}")), true)
+        match (decision, crop) {
+            (ReprojectAction::FallbackToInProcess, _) => {
+                tracing::debug!(src = %src, crs = ?crop_crs, "async_tiff: cross-CRS crop (non-EPSG or unknown source EPSG) -- falling back to in_process");
+                return crate::providers::download_in_process_with_crs(src, dst, crop, crop_crs);
             }
-            (Some(c), None, _, ReprojectAction::EpsgToEpsg { src_epsg }) => {
-                // SAFETY: reproject_decision returns EpsgToEpsg only when crop_crs is Some
-                let user_crs = match crop_crs {
-                    Some(s) => s,
+            (ReprojectAction::EpsgToEpsg { src_epsg }, Some(c)) => {
+                let projected = match hint_projected {
+                    // Hint already pre-projected — use it directly.
+                    Some((projected, _)) => {
+                        tracing::debug!(
+                            src = %src, src_epsg = %src_epsg,
+                            projected_bbox = ?(projected.min_x, projected.min_y, projected.max_x, projected.max_y),
+                            "async_tiff: cross-CRS crop pre-projected via hint (parallel with IFD fetch)",
+                        );
+                        projected
+                    }
                     None => {
-                        return Err(Error::Other(
-                            "async_tiff: reproject_decision inconsistency (EpsgToEpsg w/o crop_crs)".into(),
-                        ));
+                        // SAFETY: reproject_decision returns EpsgToEpsg only when crop_crs is Some
+                        let user_crs = match crop_crs {
+                            Some(s) => s,
+                            None => {
+                                return Err(Error::Other(
+                                    "async_tiff: reproject_decision inconsistency (EpsgToEpsg w/o crop_crs)".into(),
+                                ));
+                            }
+                        };
+                        let projected = project_bbox_to_source_crs(c, user_crs, src_epsg).await?;
+                        tracing::debug!(
+                            src = %src, user_crs = %user_crs, src_epsg = %src_epsg,
+                            projected_bbox = ?(projected.min_x, projected.min_y, projected.max_x, projected.max_y),
+                            "async_tiff: cross-CRS crop reprojected via pure-Rust proj",
+                        );
+                        projected
                     }
                 };
-                let projected = project_bbox_to_source_crs(c, user_crs, src_epsg).await?;
-                tracing::debug!(
-                    src = %src, user_crs = %user_crs, src_epsg = %src_epsg,
-                    projected_bbox = ?(projected.min_x, projected.min_y, projected.max_x, projected.max_y),
-                    "async_tiff: cross-CRS crop reprojected via pure-Rust proj",
-                );
                 (Some(projected), Some(format!("EPSG:{src_epsg}")), true)
             }
-            (None, _, _, ReprojectAction::EpsgToEpsg { .. }) => {
+            (ReprojectAction::EpsgToEpsg { .. }, None) => {
                 // Unreachable in practice -- reproject_decision only returns
                 // EpsgToEpsg when crop_crs is Some, and crop_crs without crop is
                 // a no-op (no window to project). Treat as native path.
                 (None, crop_crs.map(str::to_string), false)
             }
-            (_, _, _, ReprojectAction::FallbackToInProcess) => {
-                tracing::debug!(src = %src, crs = ?crop_crs, "async_tiff: cross-CRS crop (non-EPSG or unknown source EPSG) -- falling back to in_process");
-                return crate::providers::download_in_process_with_crs(src, dst, crop, crop_crs);
-            }
-            (_, _, _, ReprojectAction::None) => (crop, crop_crs.map(str::to_string), false),
-            // Defensive catch-all: hint produced `prejected_crop_via_hint`
-            // ONLY when hint_decision was `EpsgToEpsg`. The first arm covers
-            // that; any other combination of (Some prejected, non-EpsgToEpsg
-            // hint) shouldn't be reachable but the compiler can't prove it.
-            (Some(c), Some(_), _, ReprojectAction::EpsgToEpsg { src_epsg }) => {
-                let user_crs = match crop_crs {
-                    Some(s) => s,
-                    None => return Err(Error::Other(
-                        "async_tiff: defensive arm: EpsgToEpsg w/o crop_crs".into(),
-                    )),
-                };
-                let projected = project_bbox_to_source_crs(c, user_crs, src_epsg).await?;
-                (Some(projected), Some(format!("EPSG:{src_epsg}")), true)
-            }
+            (ReprojectAction::None, _) => (crop, crop_crs.map(str::to_string), false),
         };
 
     // Tiled-COG check: we only support tiled output today; strip-only TIFFs
     // get the libgdal fallback (which uses scanline IO transparently).
-    if ifd.tile_width().is_none() || ifd.tile_height().is_none() {
-        tracing::info!(src = %src, "async_tiff: source is not tiled -- P2->P1 libgdal fallback (correct but slower; no HTTP/2 multiplexing)");
-        return crate::providers::download_in_process_with_crs(
-            src,
-            dst,
-            effective_crop,
-            effective_crs.as_deref(),
-        );
-    }
+    let (tile_w, tile_h) = match (ifd.tile_width(), ifd.tile_height()) {
+        (Some(w), Some(h)) => (w as usize, h as usize),
+        _ => {
+            tracing::info!(src = %src, "async_tiff: source is not tiled -- P2->P1 libgdal fallback (correct but slower; no HTTP/2 multiplexing)");
+            return crate::providers::download_in_process_with_crs(
+                src,
+                dst,
+                effective_crop,
+                effective_crs.as_deref(),
+            );
+        }
+    };
 
     // Resolve the source geo_transform from the IFD's tags.
     let (origin_x, pix_w, origin_y, pix_h) = ifd_geo_transform(ifd)?;
@@ -722,9 +706,17 @@ pub async fn download_via_async_tiff_with_crs_and_meta(
         },
     };
 
+    let ctx = StitchContext::new(
+        window,
+        (origin_x, pix_w, origin_y, pix_h),
+        (tile_w, tile_h),
+        (src_cols_total, src_rows_total),
+        ifd_epsg_from_gkd(ifd).map(u32::from),
+    );
+
     // The actual tile-IO + decode happens in a sync helper so the GDAL
     // write side can share the same blocking section.
-    let res = fetch_and_stitch_then_write(dst, ifd, &reader, &tiff, src, &parsed, origin_x, pix_w, origin_y, pix_h, src_cols_total, src_rows_total, window).await;
+    let res = fetch_and_stitch_then_write(dst, ifd, &reader, src, &parsed, &ctx).await;
     // Increment the test-only counter only when the proj path was used AND the
     // write succeeded. Tests assert this to prove the libgdal fallback was not
     // silently taken when the proj path was expected.
@@ -774,32 +766,79 @@ fn tile_range(pixel_start: usize, pixel_end: usize, tile_size: usize) -> (usize,
     (first, last + 1)
 }
 
-/// Tile-fetch + per-tile decode + stitch into the output buffer, then write
-/// the GeoTIFF via libgdal. Crosses an `await` boundary internally for the
-/// IO but is otherwise synchronous from the caller's standpoint.
-#[allow(clippy::too_many_arguments)]
-async fn fetch_and_stitch_then_write(
-    dst: &Path,
-    ifd: &ImageFileDirectory,
-    reader: &ObjectReader,
-    _tiff: &TIFF,
-    src: &str,
-    parsed: &ParsedSource,
+/// Bundles the geo-transform, output window, tile grid, clipped read bounds
+/// and source EPSG threaded through the stitch path (fetch/stitch/place).
+#[derive(Debug, Clone, Copy)]
+struct StitchContext {
     origin_x: f64,
     pix_w: f64,
     origin_y: f64,
     pix_h: f64,
-    src_cols_total: usize,
-    src_rows_total: usize,
+    /// Output pixel window (unclamped; may extend past source extent).
     window: PixelWindow,
+    tile_w: usize,
+    tile_h: usize,
+    read_col_start: usize,
+    read_row_start: usize,
+    read_col_end: usize,
+    read_row_end: usize,
+    /// Source CRS for output tagging — lifted from the IFD GeoKeyDirectory on
+    /// the async side (the IFD is !Send, so we extract the plain EPSG before
+    /// crossing into spawn_blocking). Without this the stitched GeoTIFF carries
+    /// a geo_transform but no projection, which de-georeferences the deliverable.
+    src_epsg: Option<u32>,
+}
+
+impl StitchContext {
+    /// Clamp the readable intersection to the source extent in source pixel
+    /// space and bundle the stitch-path parameters.
+    fn new(
+        window: PixelWindow,
+        geo: (f64, f64, f64, f64),
+        tile_dims: (usize, usize),
+        src_dims: (usize, usize),
+        src_epsg: Option<u32>,
+    ) -> Self {
+        let (origin_x, pix_w, origin_y, pix_h) = geo;
+        let (tile_w, tile_h) = tile_dims;
+        let (src_cols_total, src_rows_total) = src_dims;
+        let read_col_start = window.col_off.max(0) as usize;
+        let read_row_start = window.row_off.max(0) as usize;
+        let read_col_end = (window.col_off + window.cols as isize)
+            .max(0)
+            .min(src_cols_total as isize) as usize;
+        let read_row_end = (window.row_off + window.rows as isize)
+            .max(0)
+            .min(src_rows_total as isize) as usize;
+        StitchContext {
+            origin_x,
+            pix_w,
+            origin_y,
+            pix_h,
+            window,
+            tile_w,
+            tile_h,
+            read_col_start,
+            read_row_start,
+            read_col_end,
+            read_row_end,
+            src_epsg,
+        }
+    }
+}
+
+/// Tile-fetch + per-tile decode + stitch into the output buffer, then write
+/// the GeoTIFF via libgdal. Crosses an `await` boundary internally for the
+/// IO but is otherwise synchronous from the caller's standpoint.
+async fn fetch_and_stitch_then_write(
+    dst: &Path,
+    ifd: &ImageFileDirectory,
+    reader: &ObjectReader,
+    src: &str,
+    parsed: &ParsedSource,
+    ctx: &StitchContext,
 ) -> Result<PathBuf> {
     use async_tiff::TypedArray;
-    let tile_w = ifd
-        .tile_width()
-        .ok_or_else(|| Error::Other(format!("async_tiff: not tiled: {src}")))? as usize;
-    let tile_h = ifd
-        .tile_height()
-        .ok_or_else(|| Error::Other(format!("async_tiff: not tiled: {src}")))? as usize;
     if ifd.samples_per_pixel() != 1 {
         // Multi-band path not yet implemented for the async stitch; fall
         // back to libgdal which handles it transparently.
@@ -808,26 +847,20 @@ async fn fetch_and_stitch_then_write(
             src,
             dst,
             Some(CropWindow {
-                min_x: origin_x + window.col_off as f64 * pix_w,
-                max_y: origin_y + window.row_off as f64 * pix_h,
-                max_x: origin_x + (window.col_off + window.cols as isize) as f64 * pix_w,
-                min_y: origin_y + (window.row_off + window.rows as isize) as f64 * pix_h,
+                min_x: ctx.origin_x + ctx.window.col_off as f64 * ctx.pix_w,
+                max_y: ctx.origin_y + ctx.window.row_off as f64 * ctx.pix_h,
+                max_x: ctx.origin_x
+                    + (ctx.window.col_off + ctx.window.cols as isize) as f64 * ctx.pix_w,
+                min_y: ctx.origin_y
+                    + (ctx.window.row_off + ctx.window.rows as isize) as f64 * ctx.pix_h,
             }),
             None,
         );
     }
-    // Bound the readable intersection in source pixel space.
-    let read_col_start = window.col_off.max(0) as usize;
-    let read_row_start = window.row_off.max(0) as usize;
-    let read_col_end = (window.col_off + window.cols as isize)
-        .max(0)
-        .min(src_cols_total as isize) as usize;
-    let read_row_end = (window.row_off + window.rows as isize)
-        .max(0)
-        .min(src_rows_total as isize) as usize;
-
-    let (tile_col_first, tile_col_end) = tile_range(read_col_start, read_col_end, tile_w);
-    let (tile_row_first, tile_row_end) = tile_range(read_row_start, read_row_end, tile_h);
+    let (tile_col_first, tile_col_end) =
+        tile_range(ctx.read_col_start, ctx.read_col_end, ctx.tile_w);
+    let (tile_row_first, tile_row_end) =
+        tile_range(ctx.read_row_start, ctx.read_row_end, ctx.tile_h);
 
     // Fetch tiles in a single batched call for HTTP/2 pipelining.
     let mut tile_indices: Vec<(usize, usize)> = Vec::with_capacity(
@@ -848,18 +881,13 @@ async fn fetch_and_stitch_then_write(
             .map_err(|e| Error::Other(format!("async_tiff: fetch_tiles {src}: {e}")))?
     };
 
-    // Source CRS for output tagging — lifted from the IFD GeoKeyDirectory on
-    // the async side (the IFD is !Send, so we extract the plain EPSG before
-    // crossing into spawn_blocking). Without this the stitched GeoTIFF carries
-    // a geo_transform but no projection, which de-georeferences the deliverable.
-    let src_epsg: Option<u32> = ifd_epsg_from_gkd(ifd).map(u32::from);
-
     // Decode + stitch happens off the async runtime so we don't block tokio.
     // We pass owned data; decode operates synchronously on CPU.
     let registry = Arc::new(DecoderRegistry::default());
     let parsed_clone = parsed.clone();
     let dst_buf = dst.to_path_buf();
     let src_str = src.to_string();
+    let ctx = *ctx;
     tokio::task::spawn_blocking(move || -> Result<PathBuf> {
         let _ = parsed_clone; // kept for future zero-copy adapters
         let _ = src_str;
@@ -872,11 +900,11 @@ async fn fetch_and_stitch_then_write(
                 // Empty window (entirely OOB): write zero-padded output via fill.
                 return write_empty_output(
                     &dst_buf,
-                    origin_x,
-                    pix_w,
-                    origin_y,
-                    pix_h,
-                    window,
+                    ctx.origin_x,
+                    ctx.pix_w,
+                    ctx.origin_y,
+                    ctx.pix_h,
+                    ctx.window,
                     ifd_epsg(&[])?,
                     None,
                 );
@@ -890,28 +918,16 @@ async fn fetch_and_stitch_then_write(
         let dtype = first_decoded.data_type();
         match first_decoded.data().clone() {
             TypedArray::UInt16(data0) => stitch_and_write::<u16>(
-                &dst_buf, registry.clone(), iter, (first_x, first_y, data0),
-                tile_w, tile_h, &window, origin_x, pix_w, origin_y, pix_h,
-                read_col_start, read_row_start, read_col_end, read_row_end,
-                src_epsg,
+                &dst_buf, registry.clone(), iter, (first_x, first_y, data0), &ctx,
             ),
             TypedArray::Int16(data0) => stitch_and_write::<i16>(
-                &dst_buf, registry.clone(), iter, (first_x, first_y, data0),
-                tile_w, tile_h, &window, origin_x, pix_w, origin_y, pix_h,
-                read_col_start, read_row_start, read_col_end, read_row_end,
-                src_epsg,
+                &dst_buf, registry.clone(), iter, (first_x, first_y, data0), &ctx,
             ),
             TypedArray::UInt8(data0) => stitch_and_write::<u8>(
-                &dst_buf, registry.clone(), iter, (first_x, first_y, data0),
-                tile_w, tile_h, &window, origin_x, pix_w, origin_y, pix_h,
-                read_col_start, read_row_start, read_col_end, read_row_end,
-                src_epsg,
+                &dst_buf, registry.clone(), iter, (first_x, first_y, data0), &ctx,
             ),
             TypedArray::Float32(data0) => stitch_and_write::<f32>(
-                &dst_buf, registry.clone(), iter, (first_x, first_y, data0),
-                tile_w, tile_h, &window, origin_x, pix_w, origin_y, pix_h,
-                read_col_start, read_row_start, read_col_end, read_row_end,
-                src_epsg,
+                &dst_buf, registry.clone(), iter, (first_x, first_y, data0), &ctx,
             ),
             other => Err(Error::Other(format!(
                 "async_tiff: unsupported dtype {other:?} (got {dtype:?})"
@@ -930,24 +946,12 @@ fn ifd_epsg(_unused: &[u8]) -> Result<u32> {
 /// Stitch decoded tile arrays into a single output buffer + write the
 /// GeoTIFF via libgdal. The output dims and geo_transform match
 /// `gdal_translate -projwin` byte-for-byte.
-#[allow(clippy::too_many_arguments)]
 fn stitch_and_write<T>(
     dst: &Path,
     registry: Arc<DecoderRegistry>,
     rest: std::vec::IntoIter<async_tiff::Tile>,
     first: (usize, usize, Vec<T>),
-    tile_w: usize,
-    tile_h: usize,
-    window: &PixelWindow,
-    origin_x: f64,
-    pix_w: f64,
-    origin_y: f64,
-    pix_h: f64,
-    read_col_start: usize,
-    read_row_start: usize,
-    read_col_end: usize,
-    read_row_end: usize,
-    src_epsg: Option<u32>,
+    ctx: &StitchContext,
 ) -> Result<PathBuf>
 where
     T: Copy + Default + gdal::raster::GdalType + num_traits::NumCast,
@@ -956,20 +960,9 @@ where
     use gdal::raster::{Buffer, RasterCreationOptions};
     use gdal::DriverManager;
 
+    let window = &ctx.window;
     let mut out_data: Vec<T> = vec![T::default(); window.cols * window.rows];
-    place_tile(
-        &mut out_data,
-        window,
-        first.0,
-        first.1,
-        &first.2,
-        tile_w,
-        tile_h,
-        read_col_start,
-        read_row_start,
-        read_col_end,
-        read_row_end,
-    );
+    place_tile(&mut out_data, ctx, first.0, first.1, &first.2);
     for tile in rest {
         let tx = tile.x();
         let ty = tile.y();
@@ -1000,28 +993,16 @@ where
                 )));
             }
         };
-        place_tile(
-            &mut out_data,
-            window,
-            tx,
-            ty,
-            &tile_vec,
-            tile_w,
-            tile_h,
-            read_col_start,
-            read_row_start,
-            read_col_end,
-            read_row_end,
-        );
+        place_tile(&mut out_data, ctx, tx, ty, &tile_vec);
     }
 
     let out_gt = [
-        origin_x + window.col_off as f64 * pix_w,
-        pix_w,
+        ctx.origin_x + window.col_off as f64 * ctx.pix_w,
+        ctx.pix_w,
         0.0,
-        origin_y + window.row_off as f64 * pix_h,
+        ctx.origin_y + window.row_off as f64 * ctx.pix_h,
         0.0,
-        pix_h,
+        ctx.pix_h,
     ];
     let gtiff = DriverManager::get_driver_by_name("GTiff")
         .map_err(|e| Error::Other(format!("async_tiff: GTiff driver: {e}")))?;
@@ -1044,7 +1025,7 @@ where
     // projection, which propagates epsg=0 through `inspect_first_file` and
     // de-georeferences the final result. TraditionalGisOrder matches the P1
     // (`download_in_process_with_crs`) output's axis mapping.
-    if let Some(epsg) = src_epsg {
+    if let Some(epsg) = ctx.src_epsg {
         if epsg > 0 {
             use gdal::spatial_ref::{AxisMappingStrategy, SpatialRef};
             let mut sr = SpatialRef::from_epsg(epsg)
@@ -1067,33 +1048,27 @@ where
 
 /// Place `tile_data` (in tile pixel-space) into `out_data` at the
 /// correct sub-offset, clipped to the read-window bounds.
-#[allow(clippy::too_many_arguments)]
 fn place_tile<T: Copy>(
     out_data: &mut [T],
-    window: &PixelWindow,
+    ctx: &StitchContext,
     tile_x: usize,
     tile_y: usize,
     tile_data: &[T],
-    tile_w: usize,
-    tile_h: usize,
-    read_col_start: usize,
-    read_row_start: usize,
-    read_col_end: usize,
-    read_row_end: usize,
 ) {
-    let tile_px_x = tile_x * tile_w;
-    let tile_px_y = tile_y * tile_h;
-    let copy_col_start = tile_px_x.max(read_col_start);
-    let copy_row_start = tile_px_y.max(read_row_start);
-    let copy_col_end = (tile_px_x + tile_w).min(read_col_end);
-    let copy_row_end = (tile_px_y + tile_h).min(read_row_end);
+    let window = &ctx.window;
+    let tile_px_x = tile_x * ctx.tile_w;
+    let tile_px_y = tile_y * ctx.tile_h;
+    let copy_col_start = tile_px_x.max(ctx.read_col_start);
+    let copy_row_start = tile_px_y.max(ctx.read_row_start);
+    let copy_col_end = (tile_px_x + ctx.tile_w).min(ctx.read_col_end);
+    let copy_row_end = (tile_px_y + ctx.tile_h).min(ctx.read_row_end);
     if copy_col_start >= copy_col_end || copy_row_start >= copy_row_end {
         return;
     }
     for src_row in copy_row_start..copy_row_end {
         let src_row_in_tile = src_row - tile_px_y;
         let src_col_in_tile = copy_col_start - tile_px_x;
-        let src_idx = src_row_in_tile * tile_w + src_col_in_tile;
+        let src_idx = src_row_in_tile * ctx.tile_w + src_col_in_tile;
         let dst_row = (src_row as isize - window.row_off) as usize;
         let dst_col_in_out = (copy_col_start as isize - window.col_off) as usize;
         let dst_idx = dst_row * window.cols + dst_col_in_out;
@@ -1504,31 +1479,31 @@ mod tests {
         // No crop_crs -> None.
         assert_eq!(
             classify_reproject_from_hint(32633, None),
-            HintDecision::None,
+            ReprojectAction::None,
         );
         // Same EPSG -> None.
         assert_eq!(
             classify_reproject_from_hint(32633, Some("EPSG:32633")),
-            HintDecision::None,
+            ReprojectAction::None,
         );
         assert_eq!(
             classify_reproject_from_hint(32633, Some("epsg:32633")),
-            HintDecision::None,
+            ReprojectAction::None,
         );
         // Different EPSG -> EpsgToEpsg with source EPSG.
         assert_eq!(
             classify_reproject_from_hint(32633, Some("EPSG:4326")),
-            HintDecision::EpsgToEpsg { src_epsg: 32633 },
+            ReprojectAction::EpsgToEpsg { src_epsg: 32633 },
         );
-        // Non-EPSG -> Fallback.
+        // Non-EPSG -> FallbackToInProcess.
         assert_eq!(
             classify_reproject_from_hint(32633, Some("+proj=longlat +datum=WGS84")),
-            HintDecision::Fallback,
+            ReprojectAction::FallbackToInProcess,
         );
-        // Junk -> Fallback.
+        // Junk -> FallbackToInProcess.
         assert_eq!(
             classify_reproject_from_hint(32633, Some("WGS84")),
-            HintDecision::Fallback,
+            ReprojectAction::FallbackToInProcess,
         );
     }
 
