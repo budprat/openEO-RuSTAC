@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use crate::data_cube::DataCube;
 use crate::executor::ExecError;
 
-use super::sub_graph::{find_unique_result_node, require_subgraph, result_process_id};
+use super::sub_graph::{
+    find_unique_result_node, is_reducer_scalar_op, require_subgraph, result_process_id,
+};
 use super::{GeoExecutor, SENTINEL_NDVI_NA};
 
 /// openEO statistical reducers supported by [`GeoExecutor::eval_reduce_dimension`].
@@ -182,17 +184,12 @@ fn validate_reduce_subgraph_processes(
             ExecError::InvalidGraph(format!("reduce_dimension.reducer: node `{id}` has no process_id"))
         })?;
         let is_array_reducer = Reducer::from_process_id(pid).is_some();
-        // M1 (process audit): keep this set in parity with the apply kernel
-        // and the top-level registry so the same pure-numeric processes work
-        // wherever a callback runs.
-        let is_scalar_op = matches!(
-            pid,
-            "add" | "subtract" | "multiply" | "divide" | "power" | "absolute"
-                | "clip" | "min" | "max" | "sqrt" | "exp" | "ln"
-                | "mod" | "sgn" | "sign" | "floor" | "ceil" | "int" | "round"
-                | "normalized_difference" | "between"
-                | "cos" | "sin" | "tan" | "arccos" | "arcsin" | "arctan" | "arctan2"
-        );
+        // M1 (process audit): the accepted scalar-op set lives in
+        // sub_graph::is_reducer_scalar_op, kept in parity with the apply
+        // kernel and the top-level registry so the same pure-numeric
+        // processes work wherever a callback runs. The f32 dispatch arms
+        // in eval_reduce_node below must cover exactly that set.
+        let is_scalar_op = is_reducer_scalar_op(pid);
         if !is_array_reducer && !is_scalar_op {
             return Err(ExecError::InvalidGraph(format!(
                 "reduce_dimension.reducer: unsupported process `{pid}` in reducer callback \
