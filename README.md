@@ -21,6 +21,8 @@ carries an ETL foundation (`orbit-etl` + CLI/gRPC server) — see [Monorepo layo
 > (`eorst` + `rss_core`, LGPL-3.0). EORS is credited as the upstream this work derives from.
 > See [`NOTICE.md`](NOTICE.md) for full attribution.
 
+Author: Prateek Budhwar. Back end of the EO Agent JonaAI.
+
 ---
 
 ## Table of contents
